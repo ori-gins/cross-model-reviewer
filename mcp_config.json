@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "cross-model-reviewer": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_DIR}/server/index.mjs"
+      ],
+      "env": {
+        "CODEX_BIN": "codex",
+        "CLAUDE_BIN": "claude",
+        "REVIEW_TIMEOUT_MS": "180000"
+      }
+    }
+  }
+}

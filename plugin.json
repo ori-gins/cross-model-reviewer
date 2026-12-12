@@ -1,0 +1,6 @@
+{
+  "name": "cross-model-reviewer",
+  "version": "1.0.0",
+  "description": "Antigravity plugin & MCP server that invokes OpenAI Codex CLI and Claude Code CLI to review Gemini's code, architecture plans, and answers, then guides Gemini through independent self-evaluation and user approval.",
+  "author": "Antigravity User"
+}
