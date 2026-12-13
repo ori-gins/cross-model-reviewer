@@ -4,16 +4,19 @@
 
 ---
 
-## 核心能力：四维上下文共享引擎
+## 核心能力：Antigravity 上下文一致性引擎（Context Parity）
 
-跨模型评审质量高低，核心取决于 Codex 和 Claude Code 能否拿到**合适、充足、不噪杂、不泄密**的上下文。本插件在 MCP Server 内置了 `server/context.mjs` 上下文装配管线：
+跨模型评审最常见的问题是**上下文漂移**：Antigravity 能看到层级 `GEMINI.md` / `.agents/rules/`、全局规则、对话 Brain Artifact 和完整对话历史，而 Codex 默认只看 `AGENTS.md`、Claude Code 默认只看 `CLAUDE.md`。
 
-| 上下文维度 | 参数 | 机制与优势 |
+本插件在 `server/context.mjs` 中复刻了 **Antigravity 的上下文发现机制**，在派发前装配出一份**完全一致的上下文快照（带 SHA-256 `snapshotHash` 校验指纹）**同时注入给 Codex 与 Claude Code：
+
+| 上下文层 | 参数 | 与 Antigravity 对齐机制 |
 |---|---|---|
-| **1. 项目记忆与架构规范 (Memory)** | `include_project_memory`（默认 `true`）<br>`memory_paths` | 自动发现并注入工作区中的 `GEMINI.md`、`AGENTS.md`、`CLAUDE.md`、`MEMORY.md`、`.agents/rules/*.md`；支持额外传入 Antigravity Brain Artifact、ADR、设计文档路径 |
-| **2. 外部日志与运行态证据 (Logs)** | `log_paths`<br>`inline_logs`<br>`log_tail_lines`（默认 `200`） | 直接从磁盘读取测试日志 / 服务端日志 / CI 日志，**自动尾部截断**避免几 MB 日志撑爆上下文，并自动对常见 API Key / Bearer Token / GitHub Token **脱敏** |
-| **3. 本地代码与变更 (Diff & Files)** | `git_diff`（`unstaged` / `staged` / `head` / `main..HEAD`）<br>`file_paths`（支持 `src/auth.ts:10-120` 精确行号） | 由 MCP Server 直接从磁盘读取带行号的代码片段与 Git Diff，**无需 Gemini 复制粘贴大段代码**，省 Token 且防截断；同时保留外部 CLI 对工作区的只读探索能力 |
-| **4. 对话约束与预算控制 (Constraints & Budget)** | `context`、`constraints`<br>`max_context_chars`（默认 `60000`） | 传递对话中的硬性约束与**已否决方案**防止重复建议；所有注入内容使用 **XML 标签隔离**（避免 Markdown 代码块冲突），并在报告中输出 **Context Manifest（已共享上下文清单）** |
+| **1. 层级规则与全局记忆** | `include_project_memory`（默认 `true`）<br>`include_global_memory`（默认 `true`）<br>`memory_paths` | 从 `working_dir` **向上递归至 Git 仓库根目录**自动收集 `GEMINI.md`、`AGENTS.md`、`CLAUDE.md`、`MEMORY.md`、`.agents/rules/*.md`，并合并 `~/.gemini/config/` 全局规则（按规范路径去重） |
+| **2. Antigravity Brain Artifacts** | `brain_dir` | 自动加载当前 Antigravity 对话目录（`~/.gemini/jetski/brain/<conversation-id>`）下的活跃 `.md` 方案/任务 Artifact（自动忽略 `scratch/` 和 `.system_generated/`） |
+| **3. 对话历史摘要与约束** | `conversation_summary`、`context`、`constraints` | 把当前 Antigravity 对话的目标、关键决策和**已否决方案**同步给外部模型，避免重复建议 |
+| **4. 外部日志与运行态证据** | `log_paths`、`inline_logs`、`log_tail_lines`（默认 `200`） | 本地直读测试/服务端/CI 日志，**自动尾部截断** + **自动密钥脱敏**（遮蔽 API Key / Bearer / GitHub Token） |
+| **5. Git 状态、Diff 与精确行号代码** | `include_git_status`（默认 `true`）<br>`git_diff`、`file_paths`（支持 `src/auth.ts:10-120`） | 自动附带当前分支与 `git status --short`，本地直读 Git Diff 与带行号代码片段；输出 **Context Parity Manifest** 与 `snapshotHash` |
 
 ---
 

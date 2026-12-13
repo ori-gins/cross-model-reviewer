@@ -1,17 +1,21 @@
-import { access, readdir, readFile, stat } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { access, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { runProcess } from "./runners.mjs";
 
 const DEFAULT_MAX_CONTEXT_CHARS = 60_000;
 const DEFAULT_LOG_TAIL_LINES = 200;
 
-const AUTO_MEMORY_FILES = [
+const HIERARCHICAL_MEMORY_FILES = [
   "GEMINI.md",
   "AGENTS.md",
   "CLAUDE.md",
   "MEMORY.md",
   ".agents/MEMORY.md"
 ];
+
+const RULE_SUBDIRS = [".agents/rules", ".agent/rules"];
 
 /**
  * Redact common secrets/credentials from logs or injected files before
@@ -53,6 +57,24 @@ async function fileExists(filePath) {
   }
 }
 
+async function dirExists(dirPath) {
+  try {
+    await access(dirPath);
+    const s = await stat(dirPath);
+    return s.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function canonicalPath(filePath) {
+  try {
+    return await realpath(filePath);
+  } catch {
+    return resolve(filePath);
+  }
+}
+
 function truncateText(text, maxChars, mode = "head") {
   if (text.length <= maxChars) {
     return { text, truncated: false };
@@ -70,6 +92,46 @@ function truncateText(text, maxChars, mode = "head") {
 }
 
 /**
+ * Walk upward from `startDir` to find the nearest `.git` repository root.
+ * Returns null if not inside a git repository.
+ */
+export async function findGitRoot(startDir) {
+  let current = resolve(startDir);
+  while (true) {
+    try {
+      await access(join(current, ".git"));
+      return current;
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return null;
+      current = parent;
+    }
+  }
+}
+
+/**
+ * Collect ancestor directories from `workingDir` up to `repoRoot` (inclusive),
+ * ordered from closest (workingDir) to furthest (repoRoot), mirroring Antigravity's
+ * hierarchical discovery order.
+ */
+async function getHierarchyDirs(workingDir) {
+  const start = resolve(workingDir);
+  const gitRoot = await findGitRoot(start);
+  if (!gitRoot) return [start];
+
+  const dirs = [];
+  let current = start;
+  while (true) {
+    dirs.push(current);
+    if (current === gitRoot) break;
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return dirs;
+}
+
+/**
  * Parse a file path that may include an optional `:start-end` line range
  * (e.g. `src/auth.ts:10-120` or `src/auth.ts:42`).
  */
@@ -84,44 +146,79 @@ export function parseFileSpec(spec) {
 }
 
 /**
- * Auto-discover project memory & rule files (GEMINI.md, AGENTS.md, CLAUDE.md,
- * .agents/rules/*.md) plus any explicit `memoryPaths`.
+ * Mirror Antigravity's hierarchical rule & memory discovery:
+ * 1. Walk from `workingDir` up to the git repo root for GEMINI.md, AGENTS.md,
+ *    CLAUDE.md, MEMORY.md, and `.agents/rules/*.md` / `.agent/rules/*.md`.
+ * 2. Optionally include global Antigravity config (`~/.gemini/config/`).
+ * 3. Include any explicit `memoryPaths`.
+ * All files are deduplicated by canonical realpath.
  */
 export async function collectProjectMemory({
   workingDir,
   includeProjectMemory = true,
+  includeGlobalMemory = true,
+  globalConfigDir = join(homedir(), ".gemini", "config"),
   memoryPaths = [],
   budgetChars = 15_000
 }) {
   const candidatePaths = [];
   const seen = new Set();
 
-  const addCandidate = (absPath, label) => {
-    const normalized = resolve(absPath);
-    if (seen.has(normalized)) return;
-    seen.add(normalized);
-    candidatePaths.push({ absPath: normalized, label });
+  const addCandidate = async (absPath, label) => {
+    const canon = await canonicalPath(absPath);
+    if (seen.has(canon)) return;
+    seen.add(canon);
+    candidatePaths.push({ absPath: canon, label });
   };
 
   if (includeProjectMemory) {
-    for (const rel of AUTO_MEMORY_FILES) {
-      const full = join(workingDir, rel);
-      if (await fileExists(full)) {
-        addCandidate(full, rel);
+    const hierarchyDirs = await getHierarchyDirs(workingDir);
+    const baseForLabel = hierarchyDirs[hierarchyDirs.length - 1] || workingDir;
+
+    for (const dir of hierarchyDirs) {
+      for (const rel of HIERARCHICAL_MEMORY_FILES) {
+        const full = join(dir, rel);
+        if (await fileExists(full)) {
+          const display = relative(baseForLabel, full) || rel;
+          await addCandidate(full, display);
+        }
+      }
+
+      for (const ruleSubdir of RULE_SUBDIRS) {
+        const rulesDir = join(dir, ruleSubdir);
+        try {
+          const entries = await readdir(rulesDir, { withFileTypes: true });
+          for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+            if (entry.isFile() && entry.name.endsWith(".md")) {
+              const full = join(rulesDir, entry.name);
+              const display = relative(baseForLabel, full) || `${ruleSubdir}/${entry.name}`;
+              await addCandidate(full, display);
+            }
+          }
+        } catch {
+          // Directory doesn't exist — fine
+        }
       }
     }
+  }
 
-    // Discover .agents/rules/*.md
-    const rulesDir = join(workingDir, ".agents", "rules");
+  if (includeGlobalMemory && globalConfigDir && (await dirExists(globalConfigDir))) {
+    for (const fileName of ["GEMINI.md", "AGENTS.md", "MEMORY.md"]) {
+      const full = join(globalConfigDir, fileName);
+      if (await fileExists(full)) {
+        await addCandidate(full, `global:${fileName}`);
+      }
+    }
+    const globalRulesDir = join(globalConfigDir, "rules");
     try {
-      const entries = await readdir(rulesDir, { withFileTypes: true });
+      const entries = await readdir(globalRulesDir, { withFileTypes: true });
       for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
         if (entry.isFile() && entry.name.endsWith(".md")) {
-          addCandidate(join(rulesDir, entry.name), `.agents/rules/${entry.name}`);
+          await addCandidate(join(globalRulesDir, entry.name), `global:rules/${entry.name}`);
         }
       }
     } catch {
-      // Directory doesn't exist — fine
+      // No global rules dir
     }
   }
 
@@ -130,7 +227,7 @@ export async function collectProjectMemory({
     const abs = resolveUserPath(workingDir, p.trim());
     const rel = relative(workingDir, abs);
     const label = rel && !rel.startsWith("..") ? rel : abs;
-    addCandidate(abs, label);
+    await addCandidate(abs, label);
   }
 
   const blocks = [];
@@ -157,6 +254,98 @@ export async function collectProjectMemory({
   return {
     content: blocks.join("\n\n"),
     manifest: manifestEntries
+  };
+}
+
+/**
+ * Load active Markdown artifacts from an Antigravity conversation Brain directory
+ * (e.g., implementation plans, specs, task lists), ignoring `.system_generated/`,
+ * `scratch/`, hidden files, and non-markdown files.
+ */
+export async function collectBrainArtifacts({ brainDir = "", budgetChars = 12_000 }) {
+  if (!brainDir || !brainDir.trim()) {
+    return { content: "", manifest: [] };
+  }
+
+  const absBrain = resolve(brainDir.trim());
+  if (!(await dirExists(absBrain))) {
+    return { content: "", manifest: [`brain_dir:${brainDir} (not found)`] };
+  }
+
+  let entries;
+  try {
+    entries = await readdir(absBrain, { withFileTypes: true });
+  } catch {
+    return { content: "", manifest: [`brain_dir:${brainDir} (unreadable)`] };
+  }
+
+  const mdFiles = entries
+    .filter((e) => e.isFile() && e.name.endsWith(".md") && !e.name.startsWith("."))
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  const blocks = [];
+  const manifestEntries = [];
+  let remaining = budgetChars;
+
+  for (const entry of mdFiles) {
+    if (remaining <= 200) {
+      manifestEntries.push(`brain/${entry.name} (skipped: budget reached)`);
+      break;
+    }
+    const full = join(absBrain, entry.name);
+    const raw = redactSecrets(await readFile(full, "utf8"));
+    if (!raw.trim()) continue;
+    const { text, truncated } = truncateText(raw.trim(), remaining, "head");
+    remaining -= text.length;
+    blocks.push(`<brain_artifact name="${entry.name}">\n${text}\n</brain_artifact>`);
+    manifestEntries.push(`brain/${entry.name} (${text.length} chars${truncated ? ", truncated" : ""})`);
+  }
+
+  return {
+    content: blocks.join("\n\n"),
+    manifest: manifestEntries
+  };
+}
+
+/**
+ * Collect concise git branch + working tree status so external reviewers see the
+ * exact repository state (branch, modified/untracked files) just like Antigravity.
+ */
+export async function collectGitStatus({ workingDir, includeGitStatus = true }) {
+  if (!includeGitStatus) {
+    return { content: "", manifest: [] };
+  }
+  const gitRoot = await findGitRoot(workingDir);
+  if (!gitRoot) {
+    return { content: "", manifest: [] };
+  }
+
+  const [branchRes, statusRes] = await Promise.all([
+    runProcess("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: workingDir, timeoutMs: 8_000 }),
+    runProcess("git", ["status", "--short"], { cwd: workingDir, timeoutMs: 8_000 })
+  ]);
+
+  if (!branchRes.ok && !statusRes.ok) {
+    return { content: "", manifest: [] };
+  }
+
+  const branch = branchRes.ok ? branchRes.stdout.trim() : "unknown";
+  const statusLines = statusRes.ok
+    ? statusRes.stdout.trim().split(/\r?\n/).filter(Boolean)
+    : [];
+  const preview = statusLines.slice(0, 60).join("\n");
+  const suffix =
+    statusLines.length > 60 ? `\n...(${statusLines.length - 60} more files)` : "";
+
+  const content = [
+    `Branch: ${branch}`,
+    `Repo Root: ${gitRoot}`,
+    statusLines.length > 0 ? `Changed Files (${statusLines.length}):\n${preview}${suffix}` : "Working tree clean."
+  ].join("\n");
+
+  return {
+    content,
+    manifest: [`branch:${branch} (${statusLines.length} changed files)`]
   };
 }
 
@@ -331,13 +520,19 @@ export async function collectFileSnippets({
 }
 
 /**
- * Assemble all shared context (project memory, external logs, git diff,
- * workspace file snippets) under a unified character budget.
+ * Assemble a single Antigravity-aligned shared context snapshot (hierarchical
+ * rules/memory, Brain artifacts, git status, external logs, git diff, and files)
+ * with a deterministic SHA-256 fingerprint proving exact parity across reviewers.
  */
 export async function assembleReviewContext({
   workingDir = process.cwd(),
   includeProjectMemory = true,
+  includeGlobalMemory = true,
+  globalConfigDir = join(homedir(), ".gemini", "config"),
   memoryPaths = [],
+  brainDir = "",
+  conversationSummary = "",
+  includeGitStatus = true,
   logPaths = [],
   inlineLogs = "",
   logTailLines = DEFAULT_LOG_TAIL_LINES,
@@ -347,17 +542,28 @@ export async function assembleReviewContext({
   maxContextChars = DEFAULT_MAX_CONTEXT_CHARS
 }) {
   const totalBudget = Math.max(4_000, Number(maxContextChars) || DEFAULT_MAX_CONTEXT_CHARS);
-  const memoryBudget = Math.floor(totalBudget * 0.25);
-  const logBudget = Math.floor(totalBudget * 0.25);
-  const diffBudget = Math.floor(totalBudget * 0.25);
-  const filesBudget = Math.floor(totalBudget * 0.25);
+  const memoryBudget = Math.floor(totalBudget * 0.22);
+  const brainBudget = Math.floor(totalBudget * 0.18);
+  const logBudget = Math.floor(totalBudget * 0.20);
+  const diffBudget = Math.floor(totalBudget * 0.20);
+  const filesBudget = Math.floor(totalBudget * 0.20);
 
-  const [memory, logs, diff, files] = await Promise.all([
+  const [memory, brain, gitStatus, logs, diff, files] = await Promise.all([
     collectProjectMemory({
       workingDir,
       includeProjectMemory,
+      includeGlobalMemory,
+      globalConfigDir,
       memoryPaths,
       budgetChars: memoryBudget
+    }),
+    collectBrainArtifacts({
+      brainDir,
+      budgetChars: brainBudget
+    }),
+    collectGitStatus({
+      workingDir,
+      includeGitStatus
     }),
     collectExternalLogs({
       workingDir,
@@ -380,16 +586,49 @@ export async function assembleReviewContext({
       : Promise.resolve({ content: "", manifest: [] })
   ]);
 
+  const cleanedSummary = conversationSummary && conversationSummary.trim()
+    ? redactSecrets(conversationSummary.trim())
+    : "";
+
+  const snapshotPayload = [
+    memory.content,
+    brain.content,
+    cleanedSummary,
+    gitStatus.content,
+    logs.content,
+    diff.content,
+    files.content
+  ].join("\n---\n");
+
+  const snapshotHash = createHash("sha256").update(snapshotPayload).digest("hex").slice(0, 12);
+
+  const parityWarnings = [];
+  if (!cleanedSummary) {
+    parityWarnings.push("未传入 conversation_summary（外部审核器可能缺少对话历史中的隐式决策背景）");
+  }
+  if (!brainDir) {
+    parityWarnings.push("未传入 brain_dir（若本次对话有 Antigravity 方案/任务 Artifact，建议传入以保持一致）");
+  }
+
   return {
     memoryContent: memory.content,
+    brainContent: brain.content,
+    conversationSummary: cleanedSummary,
+    gitStatusContent: gitStatus.content,
     logsContent: logs.content,
     diffContent: diff.content,
     filesContent: files.content,
+    snapshotHash,
     manifest: {
+      snapshotHash,
       memory: memory.manifest,
+      brain: brain.manifest,
+      conversationSummary: cleanedSummary ? [`conversation_summary (${cleanedSummary.length} chars)`] : [],
+      gitStatus: gitStatus.manifest,
       logs: logs.manifest,
       diff: diff.manifest,
-      files: files.manifest
+      files: files.manifest,
+      parityWarnings
     }
   };
 }

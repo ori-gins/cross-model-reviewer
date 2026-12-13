@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   assembleReviewContext,
+  collectBrainArtifacts,
   collectExternalLogs,
   collectFileSnippets,
   collectProjectMemory,
@@ -110,12 +111,68 @@ test("collectFileSnippets extracts line-numbered ranges and assembleReviewContex
     const assembled = await assembleReviewContext({
       workingDir: dir,
       includeProjectMemory: false,
+      includeGlobalMemory: false,
       filePaths: ["sample.js:2-4"],
       inlineLogs: "ERR_TIMEOUT"
     });
     assert.equal(assembled.manifest.files.length, 1);
     assert.equal(assembled.manifest.logs.length, 1);
+    assert.equal(assembled.snapshotHash.length, 12);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("collectProjectMemory walks upward to git root and includes global config rules", async () => {
+  const repoRoot = await mkdtemp(join(tmpdir(), "ctx-hier-"));
+  const globalDir = await mkdtemp(join(tmpdir(), "ctx-global-"));
+  try {
+    await mkdir(join(repoRoot, ".git"), { recursive: true });
+    await writeFile(join(repoRoot, "GEMINI.md"), "Root GEMINI rule", "utf8");
+    const subDir = join(repoRoot, "packages", "api");
+    await mkdir(join(subDir, ".agents", "rules"), { recursive: true });
+    await writeFile(join(subDir, "AGENTS.md"), "Subdir AGENTS rule", "utf8");
+    await writeFile(join(subDir, ".agents", "rules", "api.md"), "API rule", "utf8");
+
+    await mkdir(join(globalDir, "rules"), { recursive: true });
+    await writeFile(join(globalDir, "GEMINI.md"), "Global GEMINI rule", "utf8");
+    await writeFile(join(globalDir, "rules", "style.md"), "Global style rule", "utf8");
+
+    const res = await collectProjectMemory({
+      workingDir: subDir,
+      includeProjectMemory: true,
+      includeGlobalMemory: true,
+      globalConfigDir: globalDir
+    });
+
+    assert.match(res.content, /Subdir AGENTS rule/);
+    assert.match(res.content, /API rule/);
+    assert.match(res.content, /Root GEMINI rule/);
+    assert.match(res.content, /Global GEMINI rule/);
+    assert.match(res.content, /Global style rule/);
+    assert.equal(res.manifest.length, 5);
+  } finally {
+    await rm(repoRoot, { recursive: true, force: true });
+    await rm(globalDir, { recursive: true, force: true });
+  }
+});
+
+test("collectBrainArtifacts loads active markdown artifacts and ignores scratch/system dirs", async () => {
+  const brainDir = await mkdtemp(join(tmpdir(), "ctx-brain-"));
+  try {
+    await writeFile(join(brainDir, "implementation_plan.md"), "# Plan\nUse WAL mode.", "utf8");
+    await writeFile(join(brainDir, "repo.url.json"), '{"url":"https://example.com"}', "utf8");
+    await mkdir(join(brainDir, "scratch"), { recursive: true });
+    await writeFile(join(brainDir, "scratch", "temp.md"), "Ignore scratch", "utf8");
+    await mkdir(join(brainDir, ".system_generated"), { recursive: true });
+    await writeFile(join(brainDir, ".system_generated", "log.md"), "Ignore system", "utf8");
+
+    const res = await collectBrainArtifacts({ brainDir });
+    assert.match(res.content, /Use WAL mode\./);
+    assert.doesNotMatch(res.content, /Ignore scratch/);
+    assert.doesNotMatch(res.content, /Ignore system/);
+    assert.equal(res.manifest.length, 1);
+  } finally {
+    await rm(brainDir, { recursive: true, force: true });
   }
 });

@@ -75,12 +75,39 @@ export function buildReviewPrompt({
     );
   }
 
+  if (assembledContext?.conversationSummary) {
+    sections.push(
+      "",
+      "<conversation_summary>",
+      assembledContext.conversationSummary,
+      "</conversation_summary>"
+    );
+  }
+
   if (assembledContext?.memoryContent) {
     sections.push(
       "",
       "<project_memory>",
       assembledContext.memoryContent,
       "</project_memory>"
+    );
+  }
+
+  if (assembledContext?.brainContent) {
+    sections.push(
+      "",
+      "<antigravity_brain_artifacts>",
+      assembledContext.brainContent,
+      "</antigravity_brain_artifacts>"
+    );
+  }
+
+  if (assembledContext?.gitStatusContent) {
+    sections.push(
+      "",
+      "<git_status>",
+      assembledContext.gitStatusContent,
+      "</git_status>"
     );
   }
 
@@ -180,12 +207,23 @@ export function formatSingleReviewBlock(reviewerLabel, result) {
 function formatContextManifest(manifest) {
   if (!manifest) return "";
   const lines = [];
-  if (manifest.memory?.length) lines.push(`- **Project Memory / Rules**: ${manifest.memory.join(", ")}`);
+  if (manifest.snapshotHash) {
+    lines.push(`- **Context Snapshot Hash**: \`${manifest.snapshotHash}\`（Codex 与 Claude Code 接收到完全一致的上下文快照）`);
+  }
+  if (manifest.memory?.length) lines.push(`- **Hierarchical Rules & Memory**: ${manifest.memory.join(", ")}`);
+  if (manifest.brain?.length) lines.push(`- **Antigravity Brain Artifacts**: ${manifest.brain.join(", ")}`);
+  if (manifest.conversationSummary?.length) {
+    lines.push(`- **Conversation Summary**: ${manifest.conversationSummary.join(", ")}`);
+  }
+  if (manifest.gitStatus?.length) lines.push(`- **Git Status**: ${manifest.gitStatus.join(", ")}`);
   if (manifest.logs?.length) lines.push(`- **External Logs**: ${manifest.logs.join(", ")}`);
   if (manifest.diff?.length) lines.push(`- **Git Diff**: ${manifest.diff.join(", ")}`);
   if (manifest.files?.length) lines.push(`- **Workspace Files**: ${manifest.files.join(", ")}`);
+  if (manifest.parityWarnings?.length) {
+    lines.push(`- **一致性提示**: ${manifest.parityWarnings.join("；")}`);
+  }
   if (lines.length === 0) return "";
-  return ["### 已共享给审核器的上下文清单 (Shared Context Manifest)", ...lines].join("\n");
+  return ["### 上下文一致性清单 (Antigravity Context Parity Manifest)", ...lines].join("\n");
 }
 
 /**

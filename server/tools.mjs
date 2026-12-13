@@ -58,13 +58,35 @@ const COMMON_REVIEW_PROPERTIES = {
     type: "boolean",
     default: true,
     description:
-      "Auto-discover and inject project memory/rules (GEMINI.md, AGENTS.md, CLAUDE.md, MEMORY.md, .agents/rules/*.md) from working_dir."
+      "Mirror Antigravity hierarchical rule/memory discovery from working_dir up to git repo root (GEMINI.md, AGENTS.md, CLAUDE.md, MEMORY.md, .agents/rules/*.md)."
+  },
+  include_global_memory: {
+    type: "boolean",
+    default: true,
+    description:
+      "Also include global Antigravity rules/memory from ~/.gemini/config/ (GEMINI.md, AGENTS.md, rules/*.md) to maintain parity with Antigravity."
+  },
+  brain_dir: {
+    type: "string",
+    description:
+      "Optional Antigravity conversation Artifact Directory path (`~/.gemini/jetski/brain/<conversation-id>`). Active `.md` artifacts (plans, specs, task lists) are automatically loaded for context parity."
+  },
+  conversation_summary: {
+    type: "string",
+    description:
+      "Concise summary of the current Antigravity conversation history (goals, key turns, decisions) so Codex and Claude Code share the same mental model as Antigravity."
+  },
+  include_git_status: {
+    type: "boolean",
+    default: true,
+    description:
+      "Automatically attach current git branch and concise `git status --short` summary."
   },
   memory_paths: {
     type: "array",
     items: { type: "string" },
     description:
-      "Explicit paths to additional memory files, Antigravity Brain artifacts, ADRs, or design docs to inject into the review."
+      "Explicit paths to additional memory files, ADRs, or design docs to inject into the review."
   },
   log_paths: {
     type: "array",
@@ -271,7 +293,11 @@ async function preparePromptAndContext(args) {
   const assembledContext = await assembleReviewContext({
     workingDir,
     includeProjectMemory: args.include_project_memory !== false,
+    includeGlobalMemory: args.include_global_memory !== false,
     memoryPaths: args.memory_paths || [],
+    brainDir: args.brain_dir || "",
+    conversationSummary: args.conversation_summary || "",
+    includeGitStatus: args.include_git_status !== false,
     logPaths: args.log_paths || [],
     inlineLogs: args.inline_logs || "",
     logTailLines: args.log_tail_lines ?? 200,

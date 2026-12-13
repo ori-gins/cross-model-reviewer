@@ -35,6 +35,7 @@ test("formatReviewBundle renders Context Manifest, session IDs, and partial fail
     reviewType: "plan",
     context: "Design event bus",
     manifest: {
+      snapshotHash: "abc123def456",
       memory: ["GEMINI.md (120 chars)"],
       logs: ["app.log (last 20/100 lines, 500 chars)"],
       diff: [],
@@ -58,7 +59,8 @@ test("formatReviewBundle renders Context Manifest, session IDs, and partial fail
     }
   });
 
-  assert.match(bundle, /已共享给审核器的上下文清单/);
+  assert.match(bundle, /上下文一致性清单/);
+  assert.match(bundle, /abc123def456/);
   assert.match(bundle, /GEMINI\.md \(120 chars\)/);
   assert.match(bundle, /codex-sess-42/);
   assert.match(bundle, /Gemini architecture plan v1/);

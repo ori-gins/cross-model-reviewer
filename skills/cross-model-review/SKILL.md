@@ -57,22 +57,23 @@ Unless the user already specified all three (reviewer tool, model, and thinking 
 
 ---
 
-### Stage 1: Assemble Shared Context & Dispatch
+### Stage 1: Assemble Antigravity-Aligned Shared Context & Dispatch
 
-Before calling the MCP tool, deliberately assemble **all 4 context pillars** (the MCP server handles disk reading, secret redaction, line numbering, log tailing, and character budgeting automatically):
+To ensure **Codex, Claude Code, and Antigravity (Gemini) operate on near-identical context**, ALWAYS assemble these layers before calling the MCP tool (the MCP server handles hierarchical discovery, Brain artifact loading, git status/diff, secret redaction, line numbering, log tailing, and character budgeting automatically):
 
-1. **待审标的与代码上下文 (Artifact + Code / Git Diff)**:
-   - For code changes in a git repo: pass `git_diff` (`"unstaged"`, `"staged"`, `"head"`, or `"main..HEAD"`) and/or `file_paths` (supports exact line ranges like `["src/auth.ts:10-120", "src/types.ts"]`) so the MCP server reads them directly from disk without burning output tokens.
+1. **Antigravity 对话状态与 Brain Artifacts (Conversation & Brain Parity — 必传)**:
+   - ALWAYS pass `conversation_summary`: a concise summary of the current Antigravity chat thread (user goals, key turns, decisions made so far) so Codex and Claude share the exact same mental model as Antigravity.
+   - ALWAYS pass `brain_dir` set to your current `<Artifact Directory Path>` (if any `.md` plans/specs/task artifacts exist in this conversation) so the MCP server automatically injects active Brain artifacts.
+   - Put hard constraints, non-goals, and **already-rejected alternatives** in `constraints`.
+2. **层级项目记忆与全局规范 (Hierarchical Memory Parity — 默认开启)**:
+   - Keep `include_project_memory: true` and `include_global_memory: true` (both default `true`). The MCP server mirrors Antigravity's exact discovery order: walking upward from `working_dir` to the git repo root (`GEMINI.md`, `AGENTS.md`, `CLAUDE.md`, `MEMORY.md`, `.agents/rules/*.md`) plus global `~/.gemini/config/` rules.
+   - If extra ADRs or design docs exist outside standard locations, pass them in `memory_paths`.
+3. **代码、Git 状态与变更 (Code & Git Parity)**:
+   - Always pass `working_dir` (absolute project root) and keep `include_git_status: true`.
+   - For code changes: pass `git_diff` (`"unstaged"`, `"staged"`, `"head"`, or `"main..HEAD"`) and/or `file_paths` (supports exact line ranges like `["src/auth.ts:10-120", "src/types.ts"]`).
    - For architecture plans, answers, or unsaved snippets: pass the text in `content`.
-   - Always pass `working_dir` (absolute project root path).
-2. **项目记忆与规范 (Project Memory & Rules)**:
-   - Keep `include_project_memory: true` (default) so `GEMINI.md`, `AGENTS.md`, `CLAUDE.md`, `MEMORY.md`, and `.agents/rules/*.md` are automatically injected.
-   - If relevant Antigravity Brain artifacts, ADRs, or design docs exist on disk, pass their paths in `memory_paths`.
-3. **外部日志与运行态证据 (External Logs & Test Output)**:
-   - When reviewing a bug fix, test failure, CI error, or performance change, pass local log file paths via `log_paths` (automatically tailed to last `log_tail_lines` lines with secret redaction) and/or recent terminal stderr/stack traces via `inline_logs`.
-4. **对话背景与隐式约束 (Conversation Context & Constraints)**:
-   - Distill the user's goal in `context`.
-   - List hard constraints, non-goals, and **already-rejected alternatives** from the chat in `constraints` so Codex/Claude don't waste feedback re-suggesting them.
+4. **外部日志与运行态证据 (External Logs & Test Output)**:
+   - When reviewing a bug fix, test failure, CI error, or performance change, pass local log files via `log_paths` (tailed to last `log_tail_lines` lines with automatic secret redaction) and/or recent stderr/stack traces via `inline_logs`.
 
 **Invoke the selected MCP tool**:
 - Both selected -> `review_with_both` with `codex_model`, `codex_reasoning_effort`, `claude_model`, `claude_effort`.
