@@ -1,11 +1,18 @@
-import { buildReviewPrompt, formatReviewBundle } from "./prompts.mjs";
-import { checkCliHealth, runClaudeReview, runCodexReview } from "./runners.mjs";
+import { assembleReviewContext } from "./context.mjs";
+import { buildReviewPrompt, formatReviewBundle, formatSingleReviewBlock } from "./prompts.mjs";
+import {
+  checkClaudeAuthHint,
+  checkCliHealth,
+  checkCodexAuthHint,
+  runClaudeReview,
+  runCodexReview
+} from "./runners.mjs";
 
 const COMMON_REVIEW_PROPERTIES = {
   content: {
     type: "string",
     description:
-      "The original Gemini code, architecture plan, diff, or answer to be reviewed."
+      "The original Gemini code, architecture plan, diff, or answer to be reviewed. Optional if `git_diff` or `file_paths` is provided."
   },
   review_type: {
     type: "string",
@@ -16,24 +23,74 @@ const COMMON_REVIEW_PROPERTIES = {
   context: {
     type: "string",
     description:
-      "Optional background requirements, constraints, or user question that led to Gemini's output."
+      "Distilled background requirements, user goals, and key conversation context that led to Gemini's output."
+  },
+  constraints: {
+    type: "array",
+    items: { type: "string" },
+    description:
+      "Hard constraints, non-goals, or already-rejected approaches from the conversation so reviewers do not re-propose them."
   },
   focus_areas: {
     type: "array",
     items: { type: "string" },
     description:
-      "Optional specific areas the reviewers should pay extra attention to (e.g., ['security', 'concurrency', 'error handling'])."
+      "Specific areas the reviewers should pay extra attention to (e.g., ['security', 'concurrency', 'error handling'])."
   },
   file_paths: {
     type: "array",
     items: { type: "string" },
     description:
-      "Optional workspace file paths that Codex / Claude Code may inspect read-only for additional context."
+      "Workspace file paths to share with reviewers. Supports optional line ranges like `src/auth.ts:10-120`."
+  },
+  inline_files: {
+    type: "boolean",
+    default: true,
+    description:
+      "If true (default), the MCP server reads `file_paths` directly from disk (with line numbers & secret redaction) and injects them into the review prompt."
+  },
+  git_diff: {
+    type: "string",
+    description:
+      "Optional local git diff mode to capture directly without copying text: 'unstaged', 'staged', 'head', or a git rev range like 'main..HEAD'."
+  },
+  include_project_memory: {
+    type: "boolean",
+    default: true,
+    description:
+      "Auto-discover and inject project memory/rules (GEMINI.md, AGENTS.md, CLAUDE.md, MEMORY.md, .agents/rules/*.md) from working_dir."
+  },
+  memory_paths: {
+    type: "array",
+    items: { type: "string" },
+    description:
+      "Explicit paths to additional memory files, Antigravity Brain artifacts, ADRs, or design docs to inject into the review."
+  },
+  log_paths: {
+    type: "array",
+    items: { type: "string" },
+    description:
+      "Local external log file paths (test logs, server logs, CI output). Tailed automatically with secret redaction."
+  },
+  inline_logs: {
+    type: "string",
+    description:
+      "Direct pasted stderr, stack trace, test output, or benchmark results (redacted automatically)."
+  },
+  log_tail_lines: {
+    type: "integer",
+    default: 200,
+    description: "Max trailing lines to read from each file in `log_paths` (default: 200)."
+  },
+  max_context_chars: {
+    type: "integer",
+    default: 60000,
+    description: "Total character budget for assembled shared context (memory + logs + diff + files). Default: 60000."
   },
   working_dir: {
     type: "string",
     description:
-      "Optional working directory (project root) for read-only repository inspection. Defaults to current working directory."
+      "Working directory (project root) for reading memory/files/git diff and read-only repo inspection. Defaults to current working directory."
   },
   language: {
     type: "string",
@@ -43,7 +100,8 @@ const COMMON_REVIEW_PROPERTIES = {
   },
   timeout_ms: {
     type: "integer",
-    description: "Optional per-reviewer timeout in milliseconds (default: 180000)."
+    description:
+      "Optional per-reviewer timeout in milliseconds (default: 180000; automatically raised to 360000 for xhigh/max effort)."
   }
 };
 
@@ -51,7 +109,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "review_with_both",
     description:
-      "Dispatch Gemini's code, architecture plan, diff, or answer to BOTH OpenAI Codex CLI and Claude Code CLI in parallel (read-only), and return a structured bundle containing the original Gemini proposal alongside both reviews for Gemini self-evaluation and user approval.",
+      "Dispatch Gemini's code, architecture plan, git diff, or answer — along with shared project memory, external logs, and workspace files — to BOTH OpenAI Codex CLI and Claude Code CLI in parallel (read-only), returning a structured bundle for Gemini self-evaluation and user approval.",
     inputSchema: {
       type: "object",
       properties: {
@@ -77,13 +135,13 @@ export const TOOL_DEFINITIONS = [
             "Optional thinking effort level for Claude Code CLI (e.g., low, medium, high, xhigh, max)."
         }
       },
-      required: ["content"]
+      required: []
     }
   },
   {
     name: "review_with_codex",
     description:
-      "Send Gemini's code, plan, diff, or answer to OpenAI Codex CLI (read-only sandbox) for independent review and return the original content + Codex feedback for Gemini self-evaluation.",
+      "Send Gemini's code, plan, diff, or answer (plus shared memory, logs, and files) to OpenAI Codex CLI (read-only sandbox) for independent review.",
     inputSchema: {
       type: "object",
       properties: {
@@ -99,13 +157,13 @@ export const TOOL_DEFINITIONS = [
             "Optional reasoning effort for Codex CLI (e.g., low, medium, high, xhigh)."
         }
       },
-      required: ["content"]
+      required: []
     }
   },
   {
     name: "review_with_claude",
     description:
-      "Send Gemini's code, plan, diff, or answer to Claude Code CLI (read-only headless mode) for independent review and return the original content + Claude Code feedback for Gemini self-evaluation.",
+      "Send Gemini's code, plan, diff, or answer (plus shared memory, logs, and files) to Claude Code CLI (read-only headless mode) for independent review.",
     inputSchema: {
       type: "object",
       properties: {
@@ -123,16 +181,71 @@ export const TOOL_DEFINITIONS = [
         allow_workspace_read: {
           type: "boolean",
           default: true,
-          description: "Allow Claude Code read-only tools (Read, Grep, Glob) to inspect workspace files."
+          description:
+            "Allow Claude Code read-only tools (Read, Grep, Glob). When false, disables all tools (`--tools \"\"`)."
         }
       },
-      required: ["content"]
+      required: []
+    }
+  },
+  {
+    name: "followup_review",
+    description:
+      "Continue a previous Codex or Claude Code review session (`session_id`) to ask follow-up questions, provide rebuttal evidence, or share newly captured logs/files for re-evaluation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        reviewer: {
+          type: "string",
+          enum: ["codex", "claude"],
+          description: "Which reviewer session to continue: 'codex' or 'claude'."
+        },
+        session_id: {
+          type: "string",
+          description: "Session ID returned by a previous review call."
+        },
+        message: {
+          type: "string",
+          description: "Follow-up question, rebuttal, or clarification to send to the reviewer."
+        },
+        log_paths: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional additional log files to attach to this follow-up."
+        },
+        inline_logs: {
+          type: "string",
+          description: "Optional additional inline logs or test output."
+        },
+        file_paths: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional additional file snippets (supports `path:start-end`)."
+        },
+        working_dir: {
+          type: "string",
+          description: "Working directory (project root)."
+        },
+        model: {
+          type: "string",
+          description: "Optional model override."
+        },
+        effort: {
+          type: "string",
+          description: "Optional reasoning/thinking effort override."
+        },
+        timeout_ms: {
+          type: "integer",
+          description: "Optional timeout in milliseconds."
+        }
+      },
+      required: ["reviewer", "session_id", "message"]
     }
   },
   {
     name: "check_reviewers_health",
     description:
-      "Verify that OpenAI Codex CLI (`codex`) and Claude Code CLI (`claude`) are installed and reachable in the current environment.",
+      "Verify that OpenAI Codex CLI (`codex`) and Claude Code CLI (`claude`) are installed, reachable, and check local authentication/config hints.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -141,27 +254,68 @@ export const TOOL_DEFINITIONS = [
   }
 ];
 
-function validateContent(args) {
-  if (!args || typeof args.content !== "string" || !args.content.trim()) {
-    throw new Error("Missing required non-empty string argument: 'content'.");
+function validateReviewTarget(args) {
+  const hasContent = typeof args?.content === "string" && args.content.trim().length > 0;
+  const hasGitDiff = typeof args?.git_diff === "string" && args.git_diff.trim().length > 0;
+  const hasFiles = Array.isArray(args?.file_paths) && args.file_paths.length > 0;
+
+  if (!hasContent && !hasGitDiff && !hasFiles) {
+    throw new Error(
+      "Must provide at least one review target: non-empty 'content', 'git_diff', or 'file_paths'."
+    );
   }
 }
 
-export async function handleToolCall(name, args = {}) {
+async function preparePromptAndContext(args) {
+  const workingDir = args.working_dir || process.cwd();
+  const assembledContext = await assembleReviewContext({
+    workingDir,
+    includeProjectMemory: args.include_project_memory !== false,
+    memoryPaths: args.memory_paths || [],
+    logPaths: args.log_paths || [],
+    inlineLogs: args.inline_logs || "",
+    logTailLines: args.log_tail_lines ?? 200,
+    gitDiff: args.git_diff || "",
+    filePaths: args.file_paths || [],
+    inlineFiles: args.inline_files !== false,
+    maxContextChars: args.max_context_chars ?? 60_000
+  });
+
+  const prompt = buildReviewPrompt({
+    content: args.content || "",
+    reviewType: args.review_type || (args.git_diff ? "diff" : "code"),
+    context: args.context,
+    constraints: args.constraints,
+    focusAreas: args.focus_areas,
+    filePaths: args.file_paths,
+    assembledContext,
+    language: args.language
+  });
+
+  return { workingDir, assembledContext, prompt };
+}
+
+export async function handleToolCall(name, args = {}, runtime = {}) {
+  const { signal = null } = runtime;
+
   switch (name) {
     case "check_reviewers_health": {
       const codexBin = process.env.CODEX_BIN || "codex";
       const claudeBin = process.env.CLAUDE_BIN || "claude";
       const [codex, claude] = await Promise.all([
-        checkCliHealth("OpenAI Codex CLI", codexBin, ["--version"]),
-        checkCliHealth("Claude Code CLI", claudeBin, ["--version"])
+        checkCliHealth("OpenAI Codex CLI", codexBin, ["--version"], checkCodexAuthHint),
+        checkCliHealth("Claude Code CLI", claudeBin, ["--version"], checkClaudeAuthHint)
       ]);
 
       const lines = [
         "# Cross-Model Reviewer Health Check",
         "",
-        `- **Codex CLI (\`${codex.bin}\`)**: ${codex.available ? `✅ Available (${codex.version})` : `❌ Unavailable — ${codex.error}`}`,
-        `- **Claude Code CLI (\`${claude.bin}\`)**: ${claude.available ? `✅ Available (${claude.version})` : `❌ Unavailable — ${claude.error}`}`
+        `- **Codex CLI (\`${codex.bin}\`)**: ${
+          codex.available ? `✅ Available (${codex.version})` : `❌ Unavailable — ${codex.error}`
+        } | Auth: ${codex.authHint}`,
+        `- **Claude Code CLI (\`${claude.bin}\`)**: ${
+          claude.available ? `✅ Available (${claude.version})` : `❌ Unavailable — ${claude.error}`
+        } | Auth: ${claude.authHint}`
       ];
 
       if (!codex.available || !claude.available) {
@@ -185,28 +339,23 @@ export async function handleToolCall(name, args = {}) {
     }
 
     case "review_with_codex": {
-      validateContent(args);
-      const prompt = buildReviewPrompt({
-        content: args.content,
-        reviewType: args.review_type,
-        context: args.context,
-        focusAreas: args.focus_areas,
-        filePaths: args.file_paths,
-        language: args.language
-      });
+      validateReviewTarget(args);
+      const { workingDir, assembledContext, prompt } = await preparePromptAndContext(args);
 
       const codexResult = await runCodexReview({
         prompt,
-        workingDir: args.working_dir || process.cwd(),
+        workingDir,
         model: args.model,
         reasoningEffort: args.reasoning_effort,
-        timeoutMs: args.timeout_ms
+        timeoutMs: args.timeout_ms,
+        signal
       });
 
       const report = formatReviewBundle({
-        originalContent: args.content,
-        reviewType: args.review_type || "code",
+        originalContent: args.content || "",
+        reviewType: args.review_type || (args.git_diff ? "diff" : "code"),
         context: args.context,
+        manifest: assembledContext.manifest,
         codexResult
       });
 
@@ -217,29 +366,24 @@ export async function handleToolCall(name, args = {}) {
     }
 
     case "review_with_claude": {
-      validateContent(args);
-      const prompt = buildReviewPrompt({
-        content: args.content,
-        reviewType: args.review_type,
-        context: args.context,
-        focusAreas: args.focus_areas,
-        filePaths: args.file_paths,
-        language: args.language
-      });
+      validateReviewTarget(args);
+      const { workingDir, assembledContext, prompt } = await preparePromptAndContext(args);
 
       const claudeResult = await runClaudeReview({
         prompt,
-        workingDir: args.working_dir || process.cwd(),
+        workingDir,
         model: args.model,
         effort: args.effort,
         allowWorkspaceRead: args.allow_workspace_read !== false,
-        timeoutMs: args.timeout_ms
+        timeoutMs: args.timeout_ms,
+        signal
       });
 
       const report = formatReviewBundle({
-        originalContent: args.content,
-        reviewType: args.review_type || "code",
+        originalContent: args.content || "",
+        reviewType: args.review_type || (args.git_diff ? "diff" : "code"),
         context: args.context,
+        manifest: assembledContext.manifest,
         claudeResult
       });
 
@@ -250,38 +394,33 @@ export async function handleToolCall(name, args = {}) {
     }
 
     case "review_with_both": {
-      validateContent(args);
-      const prompt = buildReviewPrompt({
-        content: args.content,
-        reviewType: args.review_type,
-        context: args.context,
-        focusAreas: args.focus_areas,
-        filePaths: args.file_paths,
-        language: args.language
-      });
+      validateReviewTarget(args);
+      const { workingDir, assembledContext, prompt } = await preparePromptAndContext(args);
 
-      const workingDir = args.working_dir || process.cwd();
       const [codexResult, claudeResult] = await Promise.all([
         runCodexReview({
           prompt,
           workingDir,
           model: args.codex_model,
           reasoningEffort: args.codex_reasoning_effort,
-          timeoutMs: args.timeout_ms
+          timeoutMs: args.timeout_ms,
+          signal
         }),
         runClaudeReview({
           prompt,
           workingDir,
           model: args.claude_model,
           effort: args.claude_effort,
-          timeoutMs: args.timeout_ms
+          timeoutMs: args.timeout_ms,
+          signal
         })
       ]);
 
       const report = formatReviewBundle({
-        originalContent: args.content,
-        reviewType: args.review_type || "code",
+        originalContent: args.content || "",
+        reviewType: args.review_type || (args.git_diff ? "diff" : "code"),
         context: args.context,
+        manifest: assembledContext.manifest,
         codexResult,
         claudeResult
       });
@@ -289,6 +428,68 @@ export async function handleToolCall(name, args = {}) {
       return {
         content: [{ type: "text", text: report }],
         isError: !codexResult.ok && !claudeResult.ok
+      };
+    }
+
+    case "followup_review": {
+      if (!args.reviewer || !["codex", "claude"].includes(args.reviewer)) {
+        throw new Error("Invalid 'reviewer': must be 'codex' or 'claude'.");
+      }
+      if (!args.session_id || typeof args.session_id !== "string") {
+        throw new Error("Missing required 'session_id'.");
+      }
+      if (!args.message || typeof args.message !== "string" || !args.message.trim()) {
+        throw new Error("Missing required non-empty 'message'.");
+      }
+
+      const workingDir = args.working_dir || process.cwd();
+      const extraContext = await assembleReviewContext({
+        workingDir,
+        includeProjectMemory: false,
+        logPaths: args.log_paths || [],
+        inlineLogs: args.inline_logs || "",
+        filePaths: args.file_paths || [],
+        inlineFiles: true
+      });
+
+      const promptParts = [
+        "READ-ONLY FOLLOW-UP: Continue your previous review without modifying any files.",
+        "",
+        args.message.trim()
+      ];
+      if (extraContext.logsContent) {
+        promptParts.push("", "<additional_logs>", extraContext.logsContent, "</additional_logs>");
+      }
+      if (extraContext.filesContent) {
+        promptParts.push("", "<additional_files>", extraContext.filesContent, "</additional_files>");
+      }
+      const prompt = promptParts.join("\n");
+
+      const result =
+        args.reviewer === "codex"
+          ? await runCodexReview({
+              prompt,
+              workingDir,
+              model: args.model,
+              reasoningEffort: args.effort,
+              sessionId: args.session_id,
+              timeoutMs: args.timeout_ms,
+              signal
+            })
+          : await runClaudeReview({
+              prompt,
+              workingDir,
+              model: args.model,
+              effort: args.effort,
+              sessionId: args.session_id,
+              timeoutMs: args.timeout_ms,
+              signal
+            });
+
+      const label = args.reviewer === "codex" ? "OpenAI Codex (Follow-up)" : "Claude Code (Follow-up)";
+      return {
+        content: [{ type: "text", text: formatSingleReviewBlock(label, result) }],
+        isError: !result.ok
       };
     }
 

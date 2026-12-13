@@ -58,24 +58,26 @@ NODE_BIN="$(command -v node || echo "node")"
 CODEX_BIN_RESOLVED="$(command -v codex || echo "codex")"
 CLAUDE_BIN_RESOLVED="$(command -v claude || echo "claude")"
 
-# Generate resolved mcp_config.json with absolute entry path
-cat > "${INSTALL_DIR}/mcp_config.json" <<EOF
-{
-  "mcpServers": {
-    "cross-model-reviewer": {
-      "command": "${NODE_BIN}",
-      "args": [
-        "${INSTALL_DIR}/server/index.mjs"
-      ],
-      "env": {
-        "CODEX_BIN": "${CODEX_BIN_RESOLVED}",
-        "CLAUDE_BIN": "${CLAUDE_BIN_RESOLVED}",
-        "REVIEW_TIMEOUT_MS": "180000"
+# Generate resolved mcp_config.json safely via Node JSON.stringify (handles special path characters)
+"${NODE_BIN}" -e '
+  const fs = require("node:fs");
+  const [installDir, nodeBin, codexBin, claudeBin] = process.argv.slice(1);
+  const cfg = {
+    mcpServers: {
+      "cross-model-reviewer": {
+        command: nodeBin,
+        args: [`${installDir}/server/index.mjs`],
+        env: {
+          CODEX_BIN: codexBin,
+          CLAUDE_BIN: claudeBin,
+          REVIEW_TIMEOUT_MS: "180000",
+          REVIEW_HIGH_EFFORT_TIMEOUT_MS: "360000"
+        }
       }
     }
-  }
-}
-EOF
+  };
+  fs.writeFileSync(`${installDir}/mcp_config.json`, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+' "${INSTALL_DIR}" "${NODE_BIN}" "${CODEX_BIN_RESOLVED}" "${CLAUDE_BIN_RESOLVED}"
 
 echo "✅ Installed Antigravity plugin '${PLUGIN_NAME}' to:"
 echo "   ${INSTALL_DIR}"

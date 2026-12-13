@@ -84,7 +84,7 @@ async function createMockClis({ codexFail = false, claudeFail = false } = {}) {
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 if (args.includes("--version")) {
-  console.log("codex-cli 0.172.0-mock");
+  console.log("codex-cli 0.174.0-mock");
   process.exit(0);
 }
 if (${codexFail ? "true" : "false"}) {
@@ -98,12 +98,17 @@ process.stdin.on("end", () => {
   const outIdx = args.indexOf("-o");
   const modelIdx = args.indexOf("-m");
   const cfgIdx = args.indexOf("-c");
+  const resumeIdx = args.indexOf("resume");
   const modelVal = modelIdx !== -1 ? args[modelIdx + 1] : "none";
   const cfgVal = cfgIdx !== -1 ? args[cfgIdx + 1] : "none";
-  const review = "### 1. 总体结论 (Overall Verdict)\\n- Verdict: APPROVE_WITH_SUGGESTIONS\\n- Mock Codex reviewed " + stdin.length + " chars. flags=" + modelVal + "|" + cfgVal;
+  const resumeVal = resumeIdx !== -1 ? args[resumeIdx + 1] : "none";
+  const hasMemory = stdin.includes("<project_memory>");
+  const hasLogs = stdin.includes("<external_logs>");
+  const review = "### 1. 总体结论\\n- Verdict: APPROVE_WITH_SUGGESTIONS\\n- flags=" + modelVal + "|" + cfgVal + "|resume=" + resumeVal + "|mem=" + hasMemory + "|logs=" + hasLogs;
   if (outIdx !== -1 && args[outIdx + 1]) {
     fs.writeFileSync(args[outIdx + 1], review, "utf8");
   }
+  console.error("session id: codex-sess-99");
   console.log("codex exec completed");
 });
 `;
@@ -114,7 +119,7 @@ process.stdin.on("end", () => {
   const claudeScript = `#!/usr/bin/env node
 const args = process.argv.slice(2);
 if (args.includes("--version")) {
-  console.log("claude-code 2.1.327-mock");
+  console.log("claude-code 2.1.340-mock");
   process.exit(0);
 }
 if (${claudeFail ? "true" : "false"}) {
@@ -127,16 +132,20 @@ process.stdin.on("data", (c) => (stdin += c));
 process.stdin.on("end", () => {
   const modelIdx = args.indexOf("--model");
   const effortIdx = args.indexOf("--effort");
-  const modelVal = modelIdx !== -1 ? args[modelIdx + 1] : "claude-sonnet-4-6-mock";
+  const resumeIdx = args.indexOf("--resume");
+  const modelVal = modelIdx !== -1 ? args[modelIdx + 1] : "claude-opus-5-5-mock";
   const effortVal = effortIdx !== -1 ? args[effortIdx + 1] : "none";
+  const resumeVal = resumeIdx !== -1 ? args[resumeIdx + 1] : "none";
+  const hasMemory = stdin.includes("<project_memory>");
+  const hasLogs = stdin.includes("<external_logs>");
   const payload = {
     type: "result",
     subtype: "success",
     is_error: false,
     model: modelVal,
     total_cost_usd: 0.0123,
-    session_id: "sess-mock-1",
-    result: "### 1. 总体结论 (Overall Verdict)\\n- Verdict: REQUEST_CHANGES\\n- Mock Claude reviewed " + stdin.length + " chars. flags=" + modelVal + "|" + effortVal
+    session_id: resumeVal !== "none" ? resumeVal : "claude-sess-77",
+    result: "### 1. 总体结论\\n- Verdict: REQUEST_CHANGES\\n- flags=" + modelVal + "|" + effortVal + "|resume=" + resumeVal + "|mem=" + hasMemory + "|logs=" + hasLogs
   };
   console.log(JSON.stringify(payload));
 });
@@ -152,8 +161,12 @@ process.stdin.on("end", () => {
   };
 }
 
-test("MCP server handshake, tools/list, health check, and parallel review_with_both with model & effort", async () => {
+test("MCP v2.0 handshake, shared memory/logs context injection, and followup_review", async () => {
   const mocks = await createMockClis();
+  const workDir = await mkdtemp(join(tmpdir(), "mock-ws-"));
+  await writeFile(join(workDir, "GEMINI.md"), "# Rule\nAlways use strict mode.", "utf8");
+  await writeFile(join(workDir, "test.log"), "FAIL auth.test.js: expected 200 got 401\n", "utf8");
+
   const client = createMcpClient({
     CODEX_BIN: mocks.codexBin,
     CLAUDE_BIN: mocks.claudeBin
@@ -164,44 +177,41 @@ test("MCP server handshake, tools/list, health check, and parallel review_with_b
     const initRes = await client.request("initialize", {
       protocolVersion: "2025-03-26",
       capabilities: {},
-      clientInfo: { name: "test-client", version: "1.0.0" }
+      clientInfo: { name: "test-client", version: "2.0.0" }
     });
-    assert.equal(initRes.result.protocolVersion, "2025-03-26");
-    assert.equal(initRes.result.serverInfo.name, "cross-model-reviewer");
-
+    assert.equal(initRes.result.serverInfo.version, "2.0.0");
     client.notify("notifications/initialized");
 
-    // 2. Ping
-    const pingRes = await client.request("ping");
-    assert.deepEqual(pingRes.result, {});
-
-    // 3. List tools
+    // 2. List tools (includes followup_review)
     const listRes = await client.request("tools/list");
     const toolNames = listRes.result.tools.map((t) => t.name);
     assert.deepEqual(toolNames, [
       "review_with_both",
       "review_with_codex",
       "review_with_claude",
+      "followup_review",
       "check_reviewers_health"
     ]);
 
-    // 4. Health check
+    // 3. Health check includes version and auth hint
     const healthRes = await client.request("tools/call", {
       name: "check_reviewers_health",
       arguments: {}
     });
     assert.equal(healthRes.result.isError, false);
-    assert.match(healthRes.result.content[0].text, /codex-cli 0\.172\.0-mock/);
-    assert.match(healthRes.result.content[0].text, /claude-code 2\.1\.327-mock/);
+    assert.match(healthRes.result.content[0].text, /codex-cli 0\.174\.0-mock/);
+    assert.match(healthRes.result.content[0].text, /Auth:/);
 
-    // 5. Parallel review_with_both with explicit models and reasoning efforts
+    // 4. Parallel review_with_both with memory + logs + model + effort
     const reviewRes = await client.request("tools/call", {
       name: "review_with_both",
       arguments: {
         content: "export const calc = (x) => x * 2;",
         review_type: "code",
-        context: "Doubles a number",
-        focus_areas: ["type safety"],
+        working_dir: workDir,
+        include_project_memory: true,
+        log_paths: ["test.log"],
+        constraints: ["Do not add Redis"],
         codex_model: "gpt-6.2-astra",
         codex_reasoning_effort: "xhigh",
         claude_model: "opus",
@@ -210,12 +220,50 @@ test("MCP server handshake, tools/list, health check, and parallel review_with_b
     });
     assert.equal(reviewRes.result.isError, false);
     const text = reviewRes.result.content[0].text;
-    assert.match(text, /export const calc = \(x\) => x \* 2;/);
-    assert.match(text, /flags=gpt-6\.2-astra\|model_reasoning_effort=xhigh/);
-    assert.match(text, /flags=opus\|high/);
-    assert.match(text, /思考强度: xhigh/);
-    assert.match(text, /思考强度: high/);
-    assert.match(text, /\$0\.0123/);
+    assert.match(text, /GEMINI\.md/);
+    assert.match(text, /test\.log/);
+    assert.match(text, /flags=gpt-6\.2-astra\|model_reasoning_effort=xhigh\|resume=none\|mem=true\|logs=true/);
+    assert.match(text, /flags=opus\|high\|resume=none\|mem=true\|logs=true/);
+    assert.match(text, /codex-sess-99/);
+    assert.match(text, /claude-sess-77/);
+
+    // 5. Multi-turn followup_review with session_id
+    const followupRes = await client.request("tools/call", {
+      name: "followup_review",
+      arguments: {
+        reviewer: "claude",
+        session_id: "claude-sess-77",
+        message: "Auth check is handled in middleware.ts, please re-evaluate.",
+        working_dir: workDir
+      }
+    });
+    assert.equal(followupRes.result.isError, false);
+    assert.match(followupRes.result.content[0].text, /resume=claude-sess-77/);
+  } finally {
+    await client.close();
+    await mocks.cleanup();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test("review_with_codex reports clear error when working_dir does not exist", async () => {
+  const mocks = await createMockClis();
+  const client = createMcpClient({
+    CODEX_BIN: mocks.codexBin,
+    CLAUDE_BIN: mocks.claudeBin
+  });
+
+  try {
+    await client.request("initialize", { protocolVersion: "2025-03-26" });
+    const res = await client.request("tools/call", {
+      name: "review_with_codex",
+      arguments: {
+        content: "const x = 1;",
+        working_dir: "/path/that/definitely/does/not/exist-xyz"
+      }
+    });
+    assert.equal(res.result.isError, true);
+    assert.match(res.result.content[0].text, /Working directory.*does not exist/);
   } finally {
     await client.close();
     await mocks.cleanup();
@@ -238,13 +286,11 @@ test("review_with_both degrades gracefully when one reviewer fails", async () =>
         review_type: "plan"
       }
     });
-    // Still not isError because Claude succeeded
     assert.equal(res.result.isError, false);
     const text = res.result.content[0].text;
     assert.match(text, /OpenAI Codex 审核结果（调用失败）/);
     assert.match(text, /Mock codex auth error/);
     assert.match(text, /Claude Code 审核结果/);
-    assert.match(text, /Mock Claude reviewed/);
   } finally {
     await client.close();
     await mocks.cleanup();

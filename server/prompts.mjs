@@ -1,5 +1,7 @@
 /**
  * Structured prompt builders and response formatters for cross-model review.
+ * Uses XML delimiters instead of Markdown fences so code blocks inside Gemini's
+ * artifact or logs never break prompt structure.
  */
 
 const REVIEW_TYPE_GUIDANCE = {
@@ -22,14 +24,17 @@ const REVIEW_TYPE_GUIDANCE = {
 };
 
 /**
- * Build a standardized review prompt sent to Codex CLI or Claude Code CLI.
+ * Build a standardized review prompt sent to Codex CLI or Claude Code CLI,
+ * enriched with shared project memory, external logs, git diff, and workspace files.
  */
 export function buildReviewPrompt({
-  content,
+  content = "",
   reviewType = "code",
   context = "",
+  constraints = [],
   focusAreas = [],
   filePaths = [],
+  assembledContext = null,
   language = "zh-CN"
 }) {
   const normalizedType = REVIEW_TYPE_GUIDANCE[reviewType] ? reviewType : "code";
@@ -41,7 +46,7 @@ export function buildReviewPrompt({
     "",
     "STRICT CONSTRAINTS:",
     "- READ-ONLY AUDIT: Do NOT modify, create, or delete any files in the workspace. Do NOT run destructive commands.",
-    "- Be concrete and evidence-based. Avoid vague praise or generic nitpicks.",
+    "- Be concrete and evidence-based. Respect the project memory/rules and explicit user constraints provided below; do not suggest already-rejected alternatives unless you identify a fatal flaw.",
     `- Write your review in ${language === "en" ? "English" : "Simplified Chinese (简体中文)"} (technical terms and code identifiers may remain in English).`,
     "",
     `REVIEW TYPE: ${normalizedType}`,
@@ -49,22 +54,68 @@ export function buildReviewPrompt({
   ];
 
   if (context && context.trim()) {
-    sections.push("", "USER REQUIREMENT / BACKGROUND CONTEXT:", context.trim());
+    sections.push("", "<user_context>", context.trim(), "</user_context>");
+  }
+
+  if (Array.isArray(constraints) && constraints.length > 0) {
+    sections.push(
+      "",
+      "<constraints_and_rejected_alternatives>",
+      ...constraints.map((c) => `- ${c}`),
+      "</constraints_and_rejected_alternatives>"
+    );
   }
 
   if (Array.isArray(focusAreas) && focusAreas.length > 0) {
     sections.push(
       "",
-      "SPECIFIC FOCUS AREAS REQUESTED BY THE USER:",
-      ...focusAreas.map((area) => `- ${area}`)
+      "<focus_areas>",
+      ...focusAreas.map((area) => `- ${area}`),
+      "</focus_areas>"
     );
   }
 
-  if (Array.isArray(filePaths) && filePaths.length > 0) {
+  if (assembledContext?.memoryContent) {
     sections.push(
       "",
-      "RELATED WORKSPACE FILES (you may inspect these read-only for additional context):",
-      ...filePaths.map((p) => `- ${p}`)
+      "<project_memory>",
+      assembledContext.memoryContent,
+      "</project_memory>"
+    );
+  }
+
+  if (assembledContext?.logsContent) {
+    sections.push(
+      "",
+      "<external_logs>",
+      assembledContext.logsContent,
+      "</external_logs>"
+    );
+  }
+
+  if (assembledContext?.diffContent) {
+    sections.push(
+      "",
+      "<git_diff>",
+      assembledContext.diffContent,
+      "</git_diff>"
+    );
+  }
+
+  if (assembledContext?.filesContent) {
+    sections.push(
+      "",
+      "<workspace_files>",
+      assembledContext.filesContent,
+      "</workspace_files>"
+    );
+  } else if (Array.isArray(filePaths) && filePaths.length > 0) {
+    sections.push(
+      "",
+      "<related_file_paths>",
+      "You may inspect these files read-only in the workspace for additional context:",
+      ...filePaths.map((p) => `- ${p}`),
+      "</related_file_paths>"
     );
   }
 
@@ -77,21 +128,19 @@ export function buildReviewPrompt({
     "",
     "### 2. 关键问题与风险 (Issues & Risks)",
     "- Group by severity: `[P0 严重]` (must fix: bugs, security, data loss, broken logic), `[P1 重要]` (design flaws, edge cases, perf), `[P2 建议]` (clarity, style, minor improvements).",
-    "- For each issue, explain WHY it is a problem and HOW to fix it.",
+    "- For each issue, explain WHY it is a problem and HOW to fix it (cite file/line or log evidence when available).",
     "- If no issues exist in a severity tier, omit that tier.",
     "",
     "### 3. 亮点与可取之处 (Strengths)",
     "- Briefly list what the original Gemini artifact got right.",
     "",
     "### 4. 替代或改进方案 (Alternative / Improved Proposal)",
-    "- Provide a concrete improved implementation, diff, or alternative design if you recommend changes. Otherwise state '无需替代方案，仅需按上述建议微调。'",
-    "",
-    "---",
-    "ORIGINAL GEMINI ARTIFACT TO REVIEW:",
-    "```",
-    content,
-    "```"
+    "- Provide a concrete improved implementation, diff, or alternative design if you recommend changes. Otherwise state '无需替代方案，仅需按上述建议微调。'"
   );
+
+  if (content && content.trim()) {
+    sections.push("", "<gemini_artifact>", content.trim(), "</gemini_artifact>");
+  }
 
   return sections.join("\n");
 }
@@ -104,6 +153,7 @@ export function formatSingleReviewBlock(reviewerLabel, result) {
   const metaParts = [`耗时: ${durationSec}s`];
   if (result.model) metaParts.push(`模型: ${result.model}`);
   if (result.effort) metaParts.push(`思考强度: ${result.effort}`);
+  if (result.sessionId) metaParts.push(`Session: \`${result.sessionId}\``);
   if (typeof result.costUsd === "number") {
     metaParts.push(`费用: $${result.costUsd.toFixed(4)}`);
   }
@@ -127,14 +177,26 @@ export function formatSingleReviewBlock(reviewerLabel, result) {
   ].join("\n");
 }
 
+function formatContextManifest(manifest) {
+  if (!manifest) return "";
+  const lines = [];
+  if (manifest.memory?.length) lines.push(`- **Project Memory / Rules**: ${manifest.memory.join(", ")}`);
+  if (manifest.logs?.length) lines.push(`- **External Logs**: ${manifest.logs.join(", ")}`);
+  if (manifest.diff?.length) lines.push(`- **Git Diff**: ${manifest.diff.join(", ")}`);
+  if (manifest.files?.length) lines.push(`- **Workspace Files**: ${manifest.files.join(", ")}`);
+  if (lines.length === 0) return "";
+  return ["### 已共享给审核器的上下文清单 (Shared Context Manifest)", ...lines].join("\n");
+}
+
 /**
  * Combine the original Gemini artifact with Codex and/or Claude Code reviews
  * into a structured handoff bundle for Gemini's self-evaluation & user sign-off.
  */
 export function formatReviewBundle({
-  originalContent,
+  originalContent = "",
   reviewType = "code",
   context = "",
+  manifest = null,
   codexResult = null,
   claudeResult = null
 }) {
@@ -148,15 +210,22 @@ export function formatReviewBundle({
     parts.push(`- **背景上下文**: ${context.trim()}`);
   }
 
-  parts.push(
-    "",
-    "---",
-    "",
-    "## 原始 Gemini 方案 / 代码 / 回答",
-    "```",
-    originalContent,
-    "```"
-  );
+  const manifestBlock = formatContextManifest(manifest);
+  if (manifestBlock) {
+    parts.push("", manifestBlock);
+  }
+
+  if (originalContent && originalContent.trim()) {
+    parts.push(
+      "",
+      "---",
+      "",
+      "## 原始 Gemini 方案 / 代码 / 回答",
+      "<gemini_artifact>",
+      originalContent.trim(),
+      "</gemini_artifact>"
+    );
+  }
 
   if (codexResult) {
     parts.push("", "---", "", formatSingleReviewBlock("OpenAI Codex", codexResult));
@@ -172,11 +241,11 @@ export function formatReviewBundle({
     "",
     "## 下一步指令（给 Gemini 的自我评估与用户审批流程）",
     "请 Gemini 严格按照以下流程向用户呈现最终审核报告，**在用户明确确认之前不要直接修改代码**：",
-    "1. **保留原始对比**：清晰列出「原始 Gemini 方案」「Codex 意见/方案」「Claude Code 意见/方案」。",
+    "1. **保留原始对比**：清晰列出「原始 Gemini 方案」「Codex 意见/方案」「Claude Code 意见/方案」，并注明本次已共享的上下文清单（Memory/日志/Diff/文件）。",
     "2. **Gemini 独立自我评估**：逐条审视 Codex 和 Claude Code 的意见（不要盲从，也不要盲目防卫），每条明确标注：",
     "   - ✅ **采纳**：确有漏洞/边界问题/更优设计，说明采纳理由；",
     "   - ⚖️ **部分采纳 / 权衡**：有一定道理但需结合项目约束折中处理；",
-    "   - ❌ **不采纳（反驳）**：误报、上下文理解偏差或过度设计，给出具体依据。",
+    "   - ❌ **不采纳（反驳）**：误报、上下文理解偏差或过度设计，给出具体依据（如需进一步辩论，可用返回的 Session ID 调用 `followup_review`）。",
     "3. **共识与分歧总结**：提炼三方共识点和核心分歧点，并给出 Gemini 的最终综合推荐方案。",
     "4. **交由用户审批（Human-in-the-Loop）**：明确请用户决定采用哪套方案或勾选要采纳的修改项后再执行落地。"
   );

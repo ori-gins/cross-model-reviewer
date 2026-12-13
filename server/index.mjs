@@ -2,21 +2,26 @@
 /**
  * Zero-dependency MCP Stdio Server for Cross-Model Review (Codex + Claude Code).
  * Speaks JSON-RPC 2.0 over newline-delimited stdin/stdout per MCP 2024-11-05 & 2025-03-26 specs.
+ * Supports request cancellation (`notifications/cancelled`) and progress notifications.
  */
 
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
+import { killAllActiveProcesses } from "./runners.mjs";
 import { TOOL_DEFINITIONS, handleToolCall } from "./tools.mjs";
 
 const SERVER_INFO = {
   name: "cross-model-reviewer",
-  version: "1.0.0"
+  version: "2.0.0"
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
+
+// Track in-flight requests so `notifications/cancelled` can abort child processes immediately.
+const inFlightControllers = new Map();
 
 function sendMessage(msg) {
   process.stdout.write(`${JSON.stringify(msg)}\n`);
@@ -32,11 +37,33 @@ function sendError(id, code, message, data) {
   sendMessage({ jsonrpc: "2.0", id, error });
 }
 
+function sendProgress(progressToken, progress, total, message) {
+  if (progressToken === undefined || progressToken === null) return;
+  sendMessage({
+    jsonrpc: "2.0",
+    method: "notifications/progress",
+    params: {
+      progressToken,
+      progress,
+      ...(total !== undefined ? { total } : {}),
+      ...(message ? { message } : {})
+    }
+  });
+}
+
 async function handleRequest(message) {
   const { id, method, params } = message;
 
-  // Notifications have no `id` and expect no response.
+  // Handle client notifications (no `id`)
   if (id === undefined || id === null) {
+    if (method === "notifications/cancelled") {
+      const targetId = params?.requestId;
+      const controller = inFlightControllers.get(targetId);
+      if (controller) {
+        controller.abort();
+        inFlightControllers.delete(targetId);
+      }
+    }
     return;
   }
 
@@ -71,12 +98,43 @@ async function handleRequest(message) {
       case "tools/call": {
         const toolName = params?.name;
         const toolArgs = params?.arguments ?? {};
+        const progressToken = params?._meta?.progressToken;
+
         if (!toolName || typeof toolName !== "string") {
           sendError(id, -32602, "Invalid params: missing tool name.");
           return;
         }
-        const result = await handleToolCall(toolName, toolArgs);
-        sendResult(id, result);
+
+        const controller = new AbortController();
+        inFlightControllers.set(id, controller);
+
+        // Emit periodic progress heartbeats if client supplied a progressToken
+        let tick = 0;
+        const progressTimer =
+          progressToken !== undefined && progressToken !== null
+            ? setInterval(() => {
+                tick += 1;
+                sendProgress(
+                  progressToken,
+                  tick,
+                  undefined,
+                  `Waiting for ${toolName} reviewers...`
+                );
+              }, 10_000)
+            : null;
+
+        try {
+          const result = await handleToolCall(toolName, toolArgs, {
+            signal: controller.signal,
+            onProgress: (p, total, msg) => sendProgress(progressToken, p, total, msg)
+          });
+          if (!controller.signal.aborted) {
+            sendResult(id, result);
+          }
+        } finally {
+          if (progressTimer) clearInterval(progressTimer);
+          inFlightControllers.delete(id);
+        }
         return;
       }
 
@@ -111,9 +169,18 @@ export function startStdioServer() {
     });
   });
 
-  rl.on("close", () => {
+  const shutdown = () => {
+    for (const controller of inFlightControllers.values()) {
+      controller.abort();
+    }
+    inFlightControllers.clear();
+    killAllActiveProcesses();
     process.exit(0);
-  });
+  };
+
+  rl.on("close", shutdown);
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
 }
 
 // Run when invoked directly (supports relative paths and symlinks)
